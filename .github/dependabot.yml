@@ -1,0 +1,44 @@
+# Dependabot v2 configuration for Docker-MediaInfo-PreReq
+# Keeps GitHub Actions dependencies in .github/workflows/ up to date.
+#
+# Notes:
+# - `directory` must be "/" (not ".github/workflows") so Dependabot scans
+#   all workflows under /.github/workflows/ and any root action.yml.
+# - Dependabot preserves whatever pinning style your workflow already uses:
+#   tag refs (e.g., @v7) stay tags, and full commit SHAs with a trailing
+#   version comment (e.g., @<40-char-sha> # v7.0.0) are updated in tandem.
+#   It does not convert tag refs into SHA pins on its own.
+# - Security updates bypass `cooldown` automatically once Dependabot
+#   security updates are enabled under Settings -> Code security.
+
+version: 2
+
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00" # Runs 1 hour after the Monday 06:00 UTC CI drift check
+      timezone: "UTC"
+    # Wait 7 days after a new release before opening version-update PRs
+    # (raises GitHub's 3-day default; only `default-days` applies to
+    # github-actions). Security updates are unaffected by cooldown.
+    cooldown:
+      default-days: 7
+    # Keep concurrent open version-update PRs bounded.
+    open-pull-requests-limit: 5
+    # Batch minor and patch action updates into a single PR while keeping
+    # major bumps separate for closer review.
+    groups:
+      actions-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    # Use Conventional Commits formatting for workflow update PRs
+    # (e.g., "ci(deps): bump actions/checkout from 7 to 8").
+    commit-message:
+      prefix: "ci"
+      include: "scope"
