@@ -1,0 +1,222 @@
+# CI workflow for Docker-MediaInfo-PreReq
+# Automates static analysis (CRLF, syntax, ShellCheck) and non-interactive
+# smoke testing inside the live lscr.io/linuxserver/emby container image.
+#
+# Note: The arm64 smoke-test runner (ubuntu-24.04-arm) is free for public
+# GitHub repositories. For private repositories, switch it to a paid/custom
+# arm64 runner or remove the arm64 matrix entry.
+
+name: CI
+
+on:
+  # Run on pushes and pull requests to the default branch.
+  # No `paths:` filter is set so required status checks won't hang on docs PRs.
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  # Allow manual runs from the Actions tab.
+  workflow_dispatch:
+  # Weekly check to catch upstream drift (e.g., Emby OS rebases, MKVToolNix
+  # repository changes, or broken external downloads like biftool_linux.zip).
+  schedule:
+    - cron: "0 6 * * 1" # Every Monday at 06:00 UTC
+
+# Least-privilege default token permissions for all jobs.
+permissions:
+  contents: read
+
+# Cancel superseded pull request runs without interrupting scheduled/main runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SCRIPT_PATH: MediaInfo-PreReq.sh
+  TEST_IMAGE: lscr.io/linuxserver/emby:latest
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Static checks (safe to run even against unpatched fork PRs)
+  # ---------------------------------------------------------------------------
+  lint:
+    name: Lint & ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        # Uses v7 (Node 24 runtime, safer fork defaults). For strict supply-chain
+        # hardening, consider pinning to a full commit SHA updated by Dependabot.
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify script exists and uses LF line endings
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "${SCRIPT_PATH}"
+          if grep -n $'\r' "${SCRIPT_PATH}"; then
+            echo "::error file=${SCRIPT_PATH}::CRLF line endings detected. Convert to LF."
+            exit 1
+          fi
+
+      - name: Check Bash syntax (bash -n)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n "${SCRIPT_PATH}"
+
+      - name: Run ShellCheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Prefer the runner's preinstalled ShellCheck binary; install only if absent.
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+          shellcheck --severity=style --format=tty "${SCRIPT_PATH}"
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Container smoke tests on both amd64 and arm64
+  # ---------------------------------------------------------------------------
+  smoke-test:
+    name: Container Smoke Test (${{ matrix.arch }})
+    needs: lint
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            expect_biftool: "true"
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            expect_biftool: "false"
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Pull target Emby container image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "${TEST_IMAGE}"
+          docker image inspect "${TEST_IMAGE}" \
+            --format 'Image: {{.RepoDigests}} | OS/Arch: {{.Os}}/{{.Architecture}}'
+
+      - name: Smoke test script inside container
+        shell: bash
+        env:
+          EXPECT_BIFTOOL: ${{ matrix.expect_biftool }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+
+          # Mount the script read-only at /config/MediaInfo-PreReq.sh to match the
+          # documented invocation path, and override --entrypoint so we test the
+          # script quickly without starting the full Emby/s6 daemon.
+          docker run --rm \
+            --entrypoint bash \
+            -e "EXPECT_BIFTOOL=${EXPECT_BIFTOOL}" \
+            -e "EXPECTED_ARCH=${EXPECTED_ARCH}" \
+            -v "${GITHUB_WORKSPACE}/${SCRIPT_PATH}:/config/MediaInfo-PreReq.sh:ro" \
+            "${TEST_IMAGE}" \
+            -c '
+              set -euo pipefail
+
+              echo "::group::Container environment"
+              grep -E "^(ID|VERSION_CODENAME|PRETTY_NAME)=" /etc/os-release
+              actual_arch="$(dpkg --print-architecture)"
+              echo "Detected architecture: ${actual_arch}"
+              test "${actual_arch}" = "${EXPECTED_ARCH}"
+              echo "::endgroup::"
+
+              echo "::group::1. CLI flags (--help and unknown option)"
+              # Redirect stdin from /dev/null so any unexpected prompt fails fast.
+              bash /config/MediaInfo-PreReq.sh --help </dev/null
+              if bash /config/MediaInfo-PreReq.sh --not-a-real-flag </dev/null; then
+                echo "ERROR: Expected non-zero exit status for unknown option" >&2
+                exit 1
+              fi
+              echo "::endgroup::"
+
+              echo "::group::2. Fresh install (default core tools)"
+              bash /config/MediaInfo-PreReq.sh </dev/null
+              command -v mediainfo
+              command -v mkvpropedit
+              mediainfo --Version
+              mkvpropedit --version
+              echo "::endgroup::"
+
+              echo "::group::3. Package hygiene & repo codename checks"
+              # Ensure headless container did not install the Qt/X11 GUI package.
+              if dpkg -s mkvtoolnix-gui >/dev/null 2>&1; then
+                echo "ERROR: mkvtoolnix-gui should not be installed" >&2
+                exit 1
+              fi
+              # Verify /tmp sticky-bit permissions remain intact.
+              test "$(stat -c "%a" /tmp)" = "1777"
+              # Verify APT package index lists were cleaned up.
+              test -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)"
+              # If the upstream MKVToolNix repo was added, ensure keyring,
+              # active OS codename match, and no redundant deb-src line.
+              # shellcheck source=/dev/null
+              . /etc/os-release
+              list_file="/etc/apt/sources.list.d/mkvtoolnix.download.list"
+              if [[ -f "${list_file}" ]]; then
+                test -s /etc/apt/keyrings/gpg-pub-moritzbunkus.gpg
+                grep -q " ${VERSION_CODENAME} main" "${list_file}"
+                if grep -q "^deb-src " "${list_file}"; then
+                  echo "ERROR: Unexpected deb-src entry in ${list_file}" >&2
+                  exit 1
+                fi
+              fi
+              # Verify biftool stays opt-in on default runs.
+              if command -v biftool >/dev/null 2>&1; then
+                echo "ERROR: biftool should not be installed without --with-biftool" >&2
+                exit 1
+              fi
+              echo "::endgroup::"
+
+              echo "::group::4. Idempotent re-run (default)"
+              bash /config/MediaInfo-PreReq.sh </dev/null
+              echo "::endgroup::"
+
+              echo "::group::5. Optional --with-biftool path"
+              # Exercises the incremental path (core tools already installed).
+              bash /config/MediaInfo-PreReq.sh --with-biftool </dev/null
+              if [[ "${EXPECT_BIFTOOL}" == "true" ]]; then
+                command -v biftool
+                test -x /usr/local/bin/biftool
+                test -x /usr/local/bin/biftool_processor
+                # Verify binary executes (126 = exec error, 127 = missing file/lib).
+                rc=0
+                /usr/local/bin/biftool >/dev/null 2>&1 || rc=$?
+                if [[ "${rc}" -eq 126 || "${rc}" -eq 127 ]]; then
+                  echo "ERROR: biftool failed to execute (exit ${rc})" >&2
+                  exit 1
+                fi
+                # Re-run to verify unzip -oq overwrites cleanly with no prompt.
+                bash /config/MediaInfo-PreReq.sh --with-biftool </dev/null
+              else
+                if command -v biftool >/dev/null 2>&1; then
+                  echo "ERROR: biftool should be skipped on ${actual_arch}" >&2
+                  exit 1
+                fi
+              fi
+              test -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)"
+              echo "::endgroup::"
+            '
